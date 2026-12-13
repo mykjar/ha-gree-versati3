@@ -107,10 +107,16 @@ ATTR_VALUE: Final = "value"
 
 DEFAULT_MAX_DATAGRAM_BYTES: Final = 8192
 
+# A pump that stops answering is looked for on the network by its device ID,
+# at most this often, in case it was given a new IP address.
+REDISCOVERY_BACKOFF_SECONDS: Final = 300
+
 DATA_ENTRIES: Final = "entries"
 DATA_CLIENT: Final = "client"
 DATA_COORDINATOR: Final = "coordinator"
 DATA_HEATING: Final = "heating"
+# The options the running entry was set up or last retuned with.
+DATA_OPTIONS: Final = "options"
 
 MODE_OPTIONS: Final[dict[str, int]] = {
     "Heat": 1,

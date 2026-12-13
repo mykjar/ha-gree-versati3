@@ -210,6 +210,7 @@ Options flow:
 - The AES key must be exactly 16 bytes (UTF-8 byte length).
 - The integration does not log the key.
 - If a parameter is not returned by the device, corresponding entities are marked unavailable.
+- If the pump stops answering, for example because your router gave it a new IP address, the integration broadcasts a scan on the local network and looks for the pump by its `device_id`. If the pump answers at a new address, the integration switches to it and saves it as the new `host`. It scans at most once every 5 minutes. The scan needs Home Assistant and the pump on the same subnet, with broadcasts allowed. A DHCP reservation for the pump is still the most reliable setup.
 
 ### Getting `device_id` and `key`
 
