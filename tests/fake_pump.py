@@ -22,10 +22,16 @@ GCM_NONCE = b"\x54\x40\x78\x44\x49\x67\x5a\x51\x6c\x5e\x63\x13"
 GCM_AAD = b"qualcomm-test"
 
 PUMP_IP = "192.0.2.10"
+MOVED_IP = "192.0.2.11"
 PUMP_PORT = 7000
+BROADCAST = ("255.255.255.255", PUMP_PORT)
 FOREIGN_IP = "192.0.2.99"
 DEVICE_ID = "502cc62fc0be"
+OTHER_DEVICE_ID = "f4911e000001"
 KEY = "1234567890abcdef"
+# Every Gree device seals its answer to a scan with this key, not its own.
+GENERIC_KEY = "a3K8Bx%2r8Y7#xDh"
+SCAN = b'{"t":"scan"}'
 
 Address = tuple[str, int]
 Datagram = tuple[bytes, Address]
@@ -56,6 +62,27 @@ def seal(payload: dict[str, Any], *, encryption: str = ECB) -> bytes:
         envelope["tag"] = _b64(tag)
     else:
         envelope["pack"] = _b64(_ecb().encrypt(pad(raw, AES.block_size)))
+    return json.dumps(envelope).encode()
+
+
+def scan_reply(device_id: str = DEVICE_ID, *, cid_in_envelope: bool = True) -> bytes:
+    """Return a device's answer to a scan, sealed with the generic key.
+
+    Some firmware leaves the envelope's ``cid`` empty: then only the sealed
+    ``mac`` says which device answered.
+    """
+    body = {"t": "dev", "cid": device_id, "mac": device_id, "name": "", "ver": "V1.0"}
+    sealed = AES.new(GENERIC_KEY.encode(), AES.MODE_ECB).encrypt(
+        pad(json.dumps(body).encode(), AES.block_size)
+    )
+    envelope = {
+        "t": "pack",
+        "i": 1,
+        "uid": 0,
+        "cid": device_id if cid_in_envelope else "",
+        "tcid": "",
+        "pack": _b64(sealed),
+    }
     return json.dumps(envelope).encode()
 
 
@@ -129,6 +156,12 @@ class WirePump:
       someone else on the network raced the pump.
     - ``chatter``: a datagram that keeps arriving, forever, while the client waits.
     - ``tamper``: rewrites each reply datagram the pump sends.
+    - ``ip``: where the pump is; change it to move the pump to a new address.
+    - ``cid_in_scan_reply``: whether the pump names itself in the plaintext
+      envelope of its answer to a scan.
+    - ``neighbours``: other devices' answers to a broadcast scan, which reach
+      the client ahead of the pump's own.
+    ``scans`` counts the broadcast scans the pump heard.
     """
 
     def __init__(
@@ -150,6 +183,9 @@ class WirePump:
         self.chatter: Datagram | None = None
         self.tamper: Callable[[bytes], bytes] | None = None
         self.received: list[Request] = []
+        self.cid_in_scan_reply = True
+        self.neighbours: list[Datagram] = []
+        self.scans = 0
 
     @property
     def address(self) -> Address:
@@ -161,6 +197,13 @@ class WirePump:
     def datagrams_after_send(self, data: bytes, address: Address) -> list[Datagram]:
         """Return what reaches the client after it sends ``data`` to ``address``."""
         datagrams = list(self.ahead)
+        if address == BROADCAST and data == SCAN:
+            self.scans += 1
+            datagrams.extend(self.neighbours)
+            if not self.silent:
+                reply = scan_reply(cid_in_envelope=self.cid_in_scan_reply)
+                datagrams.append((reply, self.address))
+            return datagrams
         if address != self.address:
             return datagrams
         sniffed = _sniff(data)

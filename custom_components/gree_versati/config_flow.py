@@ -56,6 +56,8 @@ class GreeVersatiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     key=user_input[CONF_KEY],
                     timeout=float(user_input[CONF_TIMEOUT]),
                     retries=DEFAULT_RETRIES,
+                    # Save where the pump answered, if not where it was said to be.
+                    on_host_change=lambda host: user_input.update({CONF_HOST: host}),
                 )
 
                 try:

@@ -6,7 +6,7 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 
 from .client import GreeVersatiProtocolClient
 from .constants import (
@@ -18,6 +18,7 @@ from .constants import (
     DATA_COORDINATOR,
     DATA_ENTRIES,
     DATA_HEATING,
+    DATA_OPTIONS,
     DEFAULT_RETRIES,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
@@ -44,6 +45,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: GreeVersatiConfigEntry) 
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN].setdefault(DATA_ENTRIES, {})
 
+    @callback
+    def save_host(host: str) -> None:
+        """Remember where the pump was found, for the next start."""
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_HOST: host}
+        )
+
     client = GreeVersatiProtocolClient(
         host=entry.data[CONF_HOST],
         port=entry.data[CONF_PORT],
@@ -51,6 +59,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: GreeVersatiConfigEntry) 
         key=entry.data[CONF_KEY],
         timeout=float(entry.data[CONF_TIMEOUT]),
         retries=DEFAULT_RETRIES,
+        on_host_change=save_host,
     )
 
     scan_interval = int(entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL))
@@ -64,6 +73,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: GreeVersatiConfigEntry) 
         DATA_CLIENT: client,
         DATA_COORDINATOR: coordinator,
         DATA_HEATING: await async_setup_heating(hass, entry, coordinator),
+        DATA_OPTIONS: dict(entry.options),
     }
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -90,8 +100,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: GreeVersatiConfigEntry)
 async def async_reload_entry(hass: HomeAssistant, entry: GreeVersatiConfigEntry) -> None:
     """Reload the config entry when options change."""
     runtime_data = hass.data[DOMAIN][DATA_ENTRIES].get(entry.entry_id)
+    if runtime_data is not None and dict(entry.options) == runtime_data[DATA_OPTIONS]:
+        # Only the entry's data changed: the pump's new address, which the
+        # client found and already uses.
+        return
     heating = runtime_data.get(DATA_HEATING) if runtime_data else None
     if heating is not None and heating.apply_options(entry.options):
+        runtime_data[DATA_OPTIONS] = dict(entry.options)
         return
     await hass.config_entries.async_reload(entry.entry_id)
 

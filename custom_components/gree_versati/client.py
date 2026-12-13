@@ -7,6 +7,7 @@ import base64
 import json
 import logging
 import socket
+import time
 from collections.abc import Callable, Sequence
 from typing import Any, Literal, NamedTuple, Protocol
 
@@ -15,7 +16,7 @@ from Crypto.Util.Padding import pad, unpad
 
 from homeassistant.exceptions import HomeAssistantError
 
-from .constants import DEFAULT_MAX_DATAGRAM_BYTES
+from .constants import DEFAULT_MAX_DATAGRAM_BYTES, REDISCOVERY_BACKOFF_SECONDS
 
 ENCRYPTION_ECB = "ECB"
 ENCRYPTION_GCM = "GCM"
@@ -23,6 +24,13 @@ ENCRYPTION_GCM = "GCM"
 # Values observed in working open-source protocol implementations for GCM devices.
 GCM_NONCE = b"\x54\x40\x78\x44\x49\x67\x5a\x51\x6c\x5e\x63\x13"
 GCM_AAD = b"qualcomm-test"
+
+# Every Gree device answers a broadcast scan, sealed with this well-known key
+# rather than its own.
+GENERIC_KEY = b"a3K8Bx%2r8Y7#xDh"
+GENERIC_GCM_KEY = b"{yxAHAY_Lm6pbC/<"
+SCAN_MESSAGE = b'{"t":"scan"}'
+BROADCAST_ADDRESS = "255.255.255.255"
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -65,6 +73,8 @@ class _UdpSocket:
     def __init__(self) -> None:
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.setblocking(False)
+        # Needed to scan for a pump that moved.
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
 
     async def sendto(self, data: bytes, address: Address) -> None:
         await asyncio.get_running_loop().sock_sendto(self._sock, data, address)
@@ -79,7 +89,12 @@ class _UdpSocket:
 
 
 class GreeVersatiProtocolClient:
-    """Minimal async UDP JSON client with AES pack support."""
+    """Minimal async UDP JSON client with AES pack support.
+
+    When the pump stops answering, the client scans the network for it by its
+    device ID; if it answers at a new address, the client moves there and
+    tells ``on_host_change``.
+    """
 
     def __init__(
         self,
@@ -91,6 +106,9 @@ class GreeVersatiProtocolClient:
         retries: int,
         *,
         socket_factory: Callable[[], DatagramSocket] = _UdpSocket,
+        on_host_change: Callable[[str], None] | None = None,
+        rediscovery_backoff: float = REDISCOVERY_BACKOFF_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._host = host
         self._port = port
@@ -101,6 +119,15 @@ class GreeVersatiProtocolClient:
         # The encryption and request format each operation last worked with.
         self._working: dict[_Operation, _Combination] = {}
         self._open_socket = socket_factory
+        self._on_host_change = on_host_change
+        self._rediscovery_backoff = rediscovery_backoff
+        self._clock = clock
+        self._next_scan_at: float | None = None
+
+    @property
+    def host(self) -> str:
+        """Where the client asks the pump: as configured, or where it was found."""
+        return self._host
 
     @staticmethod
     def validate_key_string(key: str) -> bool:
@@ -142,7 +169,7 @@ class GreeVersatiProtocolClient:
                 raise GreeVersatiClientError("Device reply held no values")
             return {key: values[key] for key in keys if key in values}
 
-        return await self._async_exchange("read", formats, requested_values)
+        return await self._async_exchange_or_rediscover("read", formats, requested_values)
 
     async def async_set(self, params: dict[str, Any]) -> None:
         """Set one or more parameters on the device."""
@@ -169,7 +196,102 @@ class GreeVersatiProtocolClient:
             if isinstance(status, int) and status not in (0, 200):
                 raise GreeVersatiClientError(f"Device returned error code: {status}")
 
-        await self._async_exchange("write", formats, confirm)
+        await self._async_exchange_or_rediscover("write", formats, confirm)
+
+    async def _async_exchange_or_rediscover[T](
+        self,
+        operation: _Operation,
+        formats: Sequence[dict[str, Any]],
+        accept: Callable[[dict[str, Any]], T],
+    ) -> T:
+        """Exchange with the pump; if it is silent, look for it elsewhere and retry.
+
+        The new address is kept only once the pump answers there in its own
+        key: anyone can answer a scan in the pump's name, only the pump can
+        do that.
+        """
+        try:
+            return await self._async_exchange(operation, formats, accept)
+        except _NoReply:
+            found_ip = await self._async_rediscover()
+            if found_ip is None:
+                raise
+
+        configured = self._host
+        self._host = found_ip
+        try:
+            result = await self._async_exchange(operation, formats, accept)
+        except GreeVersatiClientError:
+            self._host = configured
+            raise
+        _LOGGER.info(
+            "Gree Versati device_id=%s stopped answering at %s and was found at %s",
+            self._device_id,
+            configured,
+            found_ip,
+        )
+        if self._on_host_change is not None:
+            self._on_host_change(found_ip)
+        return result
+
+    async def _async_rediscover(self) -> str | None:
+        """Scan for the pump; return its address if it answered at a new one.
+
+        Scans at most once per back-off, so a pump that is switched off costs
+        one scan now and then rather than one every poll.
+        """
+        now = self._clock()
+        if self._next_scan_at is not None and now < self._next_scan_at:
+            return None
+        self._next_scan_at = now + self._rediscovery_backoff
+
+        try:
+            found_ip = await asyncio.wait_for(self._async_scan(), timeout=self._timeout)
+        except (asyncio.TimeoutError, OSError) as err:
+            _LOGGER.debug(
+                "Scan found no device_id=%s on the network: %r", self._device_id, err
+            )
+            return None
+        if found_ip == self._host:
+            return None
+        return found_ip
+
+    async def _async_scan(self) -> str:
+        """Broadcast a scan; return the address of the first answer from the pump."""
+        sock = self._open_socket()
+        try:
+            await sock.sendto(SCAN_MESSAGE, (BROADCAST_ADDRESS, self._port))
+            while True:
+                data, (sender_ip, _sender_port) = await sock.recvfrom()
+                if self._scanned_device_id(data) == self._device_id:
+                    return sender_ip
+        finally:
+            sock.close()
+
+    @staticmethod
+    def _scanned_device_id(data: bytes) -> str | None:
+        """Return which device sent a scan answer, or None if it isn't one.
+
+        Only the pack counts, not the envelope: some firmware leaves the
+        envelope's ``cid`` blank, and any datagram can carry one.
+        """
+        try:
+            envelope = json.loads(data)
+            packed = base64.b64decode(envelope["pack"])
+            tag = envelope.get("tag")
+            if isinstance(tag, str):
+                cipher = AES.new(GENERIC_GCM_KEY, AES.MODE_GCM, nonce=GCM_NONCE)
+                cipher.update(GCM_AAD)
+                raw = cipher.decrypt_and_verify(packed, base64.b64decode(tag))
+            else:
+                raw = AES.new(GENERIC_KEY, AES.MODE_ECB).decrypt(packed)
+            body = json.loads(raw[: raw.rfind(b"}") + 1])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not isinstance(body, dict) or body.get("t") != "dev":
+            return None
+        mac = body.get("mac") or body.get("cid")
+        return mac if isinstance(mac, str) else None
 
     async def _async_exchange[T](
         self,
